@@ -1,0 +1,281 @@
+systems:
+  node230:
+    bids_dir: '/tank/shared/2024/visual/AOT/bids/aot/'
+    gnl_dir: '/tank/shared/2024/visual/AOT/derivatives/aot_prep/grad_nlin'
+    derivatives_dir: '/tank/shared/2024/visual/AOT/derivatives'
+    temp_dir: '/scratch/temp/aot-prep/'
+    n_cpus: 40
+  snellius:
+    bids_dir: '/projects/0/pqsh234/aot/bids/aot/'
+    gnl_dir: '/projects/0/pqsh234/aot//derivatives/aot_prep/grad_nlin'
+    derivatives_dir: '/projects/0/pqsh234/aot/derivatives'
+    temp_dir: '/scratch/temp/aot-prep/'
+    n_cpus: 120
+sdc:
+  parameters:
+    se_bet_frac: 0.1
+    se_bet_robust: True
+    se_bet_grad: 0.3
+    gre_bet_frac: 0.01
+    gre_bet_robust: False
+    gre_bet_grad: 0.0
+    pe_dir: 'y'
+    readout_time: 0.0380145
+    mask_dilation_size: 4 # mm
+  sdc_blocks:
+    sdc_block_1:
+      func_files: ['run-01']
+      se_AP: 'dir-AP_run-01'
+      se_PA: 'dir-PA_run-01'
+    sdc_block_2:
+      func_files: ['run-02','run-03']
+      se_AP: 'dir-AP_run-02'
+      se_PA: 'dir-PA_run-02'
+    sdc_block_3:
+      func_files: ['run-04','run-05']
+      se_AP: 'dir-AP_run-03'
+      se_PA: 'dir-PA_run-03'
+    sdc_block_4:
+      func_files: ['run-06','run-07']
+      se_AP: 'dir-AP_run-04'
+      se_PA: 'dir-PA_run-04'
+    sdc_block_5:
+      func_files: ['run-08','run-09']
+      se_AP: 'dir-AP_run-05'
+      se_PA: 'dir-PA_run-05'
+    sdc_block_6:
+      func_files: ['run-10']
+      se_AP: 'dir-AP_run-06'
+      se_PA: 'dir-PA_run-06'
+  ants_se2inplane_per_run:
+    Combined:
+      dimension: 3
+      transforms: ["Rigid","Affine"]
+      metric: ["MI","MI"]
+      metric_weight: [1,1]
+      transform_parameters: [[0.1],[0.1]]
+      radius_or_number_of_bins: [32,32]
+      sampling_strategy: ["Random", "Random"]
+      sampling_percentage: [0.25, 0.25]
+      convergence_threshold: [0.00000001, 0.0000000001]
+      convergence_window_size: [10, 10]
+      smoothing_sigmas: [[2,1,0], [2,1,0]]
+      sigma_units: ["mm", "mm"]
+      shrink_factors: [[4,2,1], [4,2,1]]
+      winsorize_lower_quantile: 0.005
+      winsorize_upper_quantile: 0.995
+      number_of_iterations: [[1000,500,250], [1000,500,250]]
+      verbose: True
+      collapse_output_transforms: True
+      write_composite_transform: True
+      output_inverse_warped_image: True
+      output_warped_image: True
+      num_threads: 70
+      float: True
+      interpolation: "LanczosWindowedSinc"
+      invert_initial_moving_transform: False
+    Rigid:
+      dimension: 3
+      transforms: ["Rigid"]
+      transform_parameters: [[0.1]]
+      metric: ["MI"]
+      metric_weight: [1]
+      radius_or_number_of_bins: [32]
+      sampling_strategy: ["Random"]
+      sampling_percentage: [0.25]
+      convergence_threshold: [0.00000001]
+      convergence_window_size: [10]
+      smoothing_sigmas: [[4,2,1,0]]
+      sigma_units: ["mm"]
+      shrink_factors: [[8,4,2,1]]
+      winsorize_lower_quantile: 0.01
+      winsorize_upper_quantile: 0.99
+      number_of_iterations: [[1000,500,250,100]]
+      verbose: True
+      float: True
+      collapse_output_transforms: True
+      write_composite_transform: True
+      output_inverse_warped_image: True
+      output_warped_image: True
+      num_threads: 40
+    Affine:
+      dimension: 3
+      transforms: ["Affine"]
+      transform_parameters: [[0.1]]
+      metric: ["MI"]
+      metric_weight: [1]
+      radius_or_number_of_bins: [32]
+      sampling_strategy: ["Random"]
+      sampling_percentage: [0.25]
+      convergence_threshold: [0.00000001]
+      convergence_window_size: [10]
+      smoothing_sigmas: [[4,2,1,0]]
+      sigma_units: ["mm"]
+      shrink_factors: [[8,4,2,1]]
+      winsorize_lower_quantile: 0.01
+      winsorize_upper_quantile: 0.99
+      number_of_iterations: [[500,250,100,50]]
+      verbose: True
+      float: True
+      collapse_output_transforms: True
+      write_composite_transform: True
+      output_inverse_warped_image: True
+      output_warped_image: True
+      num_threads: 40
+    SyN:
+      dimension: 3
+      transforms: ["SyN"]
+      transform_parameters: [[0.1]]
+      metric: ["CC"]
+      metric_weight: [1]
+      radius_or_number_of_bins: [32]
+      sampling_strategy: ["Random"]
+      sampling_percentage: [0.25]
+      convergence_threshold: [0.00000001]
+      convergence_window_size: [10]
+      smoothing_sigmas: [[4,2]]
+      sigma_units: ["mm"]
+      shrink_factors: [[8,4]]
+      winsorize_lower_quantile: 0.01
+      winsorize_upper_quantile: 0.99
+      number_of_iterations: [[100,50]]
+      verbose: True
+      float: True
+      collapse_output_transforms: True
+      write_composite_transform: True
+      output_inverse_warped_image: True
+      output_warped_image: True
+      num_threads: 60
+  ants_se2inplane_per_session:
+    Combined:
+      dimension: 3
+      transforms: ["SyN"]
+      metric: ["CC"]
+      metric_weight: [1]
+      transform_parameters: [[0.1]]
+      radius_or_number_of_bins: [32]
+      sampling_strategy: ["Random"]
+      sampling_percentage: [0.25]
+      convergence_threshold: [0.000000001]
+      convergence_window_size: [10]
+      smoothing_sigmas: [[4]]
+      sigma_units: ["mm"]
+      shrink_factors: [[4]]
+      winsorize_lower_quantile: 0.01
+      winsorize_upper_quantile: 0.99
+      number_of_iterations: [[200]]
+      verbose: True
+      collapse_output_transforms: True
+      write_composite_transform: True
+      output_inverse_warped_image: True
+      output_warped_image: True
+      num_threads: 10
+      float: True
+      invert_initial_moving_transform: False
+  fireants_se2inplane_per_run:
+    Greedy:
+      scales: [8, 4, 2, 1]
+      iterations: [300, 200, 100, 50]
+      optim: 'adam'
+      lr: 0.5
+      cc_kernel_size: 5
+      tolerance: 0.0000001
+      smooth_grad_sigma: 1
+      deformation_type: 'compositive'
+reg:
+  ants_session2fiducial:
+    Rigid:
+      dimension: 3
+      transforms: ["Rigid"]
+      metric: ["MI"]
+      metric_weight: [1]
+      transform_parameters: [[0.1]]
+      radius_or_number_of_bins: [32]
+      sampling_strategy: ["Random"]
+      sampling_percentage: [0.25]
+      convergence_threshold: [0.000000001]
+      convergence_window_size: [10]
+      smoothing_sigmas: [[4,2,1,0]]
+      sigma_units: ["mm"]
+      shrink_factors: [[8,4,2,1]]
+      winsorize_lower_quantile: 0.005
+      winsorize_upper_quantile: 0.995
+      number_of_iterations: [[1000,500,250,100]]
+      interpolation: "LanczosWindowedSinc"
+      verbose: True
+      num_threads: 80
+      float: True
+      collapse_output_transforms: True
+      write_composite_transform: True
+      output_inverse_warped_image: True
+      output_warped_image: True
+  ants_fiducial2template:
+    Combined:
+      dimension: 3
+      transforms: ["Rigid","Affine","Syn"]
+      metric: ["MI","MI","CC"]
+      metric_weight: [1,1,1]
+      transform_parameters: [[0.1],[0.1],[0.1, 3.0, 0.0]]
+      radius_or_number_of_bins: [32,32,32]
+      sampling_strategy: ["Random", "Random", "Random"]
+      sampling_percentage: [0.25, 0.25, 0.25]
+      convergence_threshold: [0.0000001, 0.0000001, 0.0000001]
+      convergence_window_size: [10, 10, 10]
+      smoothing_sigmas: [[4,2,1,0], [4,2,1,0], [4,2,1,0]]
+      sigma_units: ["mm", "mm", "mm"]
+      shrink_factors: [[8,4,2,1], [8,4,2,1], [8,4,2,1]]
+      winsorize_lower_quantile: 0.01
+      winsorize_upper_quantile: 0.99
+      number_of_iterations: [[1000,500,250,100], [1000,500,250,100], [100,50,25,10]]
+      verbose: True
+      collapse_output_transforms: True
+      write_composite_transform: True
+      output_inverse_warped_image: True
+      output_warped_image: True
+      num_threads: 80
+      interpolation: "LanczosWindowedSinc"
+anat:
+  fiducial_source_folder: 'anat-3T'
+  fiducial_anatomies: ['{subject}_ses-3Tanat_T2w_brain.nii.gz',
+                      '{subject}_ses-3Tanat_T1w_FS.nii.gz']
+  fiducial_mask: '{subject}_ses-3Tanat_T2w_brainmask.nii.gz'
+  anatomies_to_spaces: ['{subject}_ses-3Tanat_T1w_first-rigid_clip4096.nii.gz',
+                     '{subject}_ses-3Tanat_T2w_first-rigid_clip4096.nii.gz',
+                     '{subject}_ses-AOTanat_acq-ALL_part-mag_T1w_fiducial-rigid.nii.gz',
+                     '{subject}_ses-AOTanat_acq-ALL_part-mag_T1map_fiducial-rigid.nii.gz',
+                     '{subject}_ses-AOTanat_acq-ALL_part-mag_inv-2_UNIT1_fiducial-rigid.nii.gz',
+                     '{subject}_ses-AOTanat_acq-3DTSEALL_T2w_fiducial-rigid.nii.gz',
+                     '{subject}_ses-3Tanat_T2w_brainmask.nii.gz',
+                     '{subject}_ses-3Tanat_T2w_brain.nii.gz',
+                     '{subject}_FScortexGM_dil.nii.gz']
+
+  mask_smoothing_fwhm: 1.5
+  mask_threshold_value: 0.25
+  atlas_MNI: 'MNI152-Nonlin-Asym-2009c'
+  atlas_MNI_T1w_file: 'CIT168toMNI152-2009c_T1w_brain.nii.gz'
+  atlas_MNI_T2w_file: 'CIT168toMNI152-2009c_T2w_brain.nii.gz'
+  sinus_MNI_mask_file: 'sinus_mask.nii.gz'
+  3T_bet_frac_T1w: 0.3
+  3T_bet_frac_T2w: 0.5
+  3T_bet_robust_T1w: False
+  3T_bet_robust_T2w: False
+  3T_bet_grad_T1w: 0.0
+  3T_bet_grad_T2w: 0.0
+  7T_bet_frac_inv2mag: 0.4
+  7T_bet_grad_inv2mag: 0.0
+  7T_bet_robust_inv2mag: False
+  sub_001:
+      T2_sinus_threshold: 50
+  sub_002:
+      T2_sinus_threshold: 50
+  sub_003:
+      T2_sinus_threshold: 50
+epi:
+  preproc_resolution: 'high_resolution'
+  high_resolution: [0.85, 0.85, 0.85]
+  medium_resolution: [1.2, 1.2, 1.2]
+  low_resolution: [1.7, 1.7, 1.7]
+  target_filename: '{subject}_ses-3Tanat_T2w_brain_T2BM_crop_resampled.nii.gz'
+  target_brainmask: '{subject}_ses-3Tanat_T2w_brainmask_T2BM_crop_resampled.nii.gz'
+
+

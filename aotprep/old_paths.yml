@@ -1,0 +1,7 @@
+paths:
+  niftis_processing: "/tank/shared/2022/arrow_of_time/bids_data/processing_cache/aotfull_niftis_processing"
+  #niftis_archive: "/tank/shared/2022/arrow_of_time/bids_data/processing_cache/aotfull_niftis_archive"               
+  niftis_archive: "/tank/shared/2022/arrow_of_time/bids_data/aotfull_1pointfix_final_reversedstc_bidsarchivetest"       
+  metadata: "/tank/shared/2022/arrow_of_time/bids_data/processing_cache/aotfull_metadata"
+  finalbids: "/tank/shared/2022/arrow_of_time/bids_data/aotfull_1pointfix_final"
+  sourcedata: "/tank/shared/2022/arrow_of_time/sourcedata"

@@ -1,0 +1,12 @@
+paths:
+  niftis_processing: "/tank/shared/2024/visual/AOT/bids_data/processing_cache/aotfull_niftis_processing_old"  
+  niftis_archive: "/tank/shared/2024/visual/AOT/bids_data/aotfull_final"           
+  metadata: "/tank/shared/2024/visual/AOT/bids_data/processing_cache/aotfull_metadata"
+  finalbids: "/tank/shared/2024/visual/AOT/bids_data/aotfull_final_old"
+  sourcedata: "/tank/shared/2024/visual/AOT/sourcedata"
+
+
+    #niftis_archive: "/tank/shared/2024/visual/AOT/bids_data/processing_cache/aotfull_niftis_archive"  
+
+
+

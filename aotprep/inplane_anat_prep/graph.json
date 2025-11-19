@@ -1,0 +1,25 @@
+[
+    {
+        "group": 1,
+        "imports": [],
+        "name": "0_nu_gre",
+        "size": 1
+    },
+    {
+        "group": 1,
+        "imports": [
+            "0_nu_gre"
+        ],
+        "name": "1_bet_IP",
+        "size": 1
+    },
+    {
+        "group": 1,
+        "imports": [
+            "1_bet_IP",
+            "0_nu_gre"
+        ],
+        "name": "2_sinker",
+        "size": 1
+    }
+]
