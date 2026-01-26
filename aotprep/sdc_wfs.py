@@ -385,9 +385,16 @@ def create_se_fieldmap_workflow(
 
     wrap_gre_node = pe.Node(wrap_function, name="wrap_function")
 
-    # implementation assumes AP-PA acquisition and workflow
-    # fixed parameters for topup taken from arguments
-    topup_node.inputs.encoding_direction = [pe_dir, pe_dir + "-"]
+    # pe_dir comes from the config, e.g. 'y'/'y-' mapped to 'j'/'j-'
+    base = pe_dir.rstrip('-')          # 'y' for both 'y' and 'y-'
+    is_neg = pe_dir.endswith('-')      # True if 'y-'
+
+    if is_neg:
+        encoding = [base + '-', base]  # e.g. ['y-', 'y']  (first = negative, second = positive)
+    else:
+        encoding = [base, base + '-']  # e.g. ['y', 'y-']
+    topup_node.inputs.encoding_direction = encoding
+    # topup_node.inputs.encoding_direction = [pe_dir, pe_dir + "-"]
     topup_node.inputs.readout_times = [readout_time, readout_time]
     topup_node.inputs.args = topup_args
 
@@ -735,7 +742,8 @@ def warp_run_to_fiducial_epispace(in_file: Path,
                                   temp_dir: Path,
                                   output_dir: Path,
                                   viz_dir: Path,
-                                  space_name: str):
+                                  space_name: str,
+                                  num_threads: int):
     """ warp_run_to_fiducial_epispace
 
     takes a functional nii file and warps it to the epi space
@@ -775,6 +783,8 @@ def warp_run_to_fiducial_epispace(in_file: Path,
             path to the visualization directory
         space_name : str
             name of the space
+        num_threads : int
+            number of cpus
     """
     input_files = split_nii(in_file, temp_dir, overwrite=False)
     mask = image_read(str(epi_space_mask_file))
@@ -808,7 +818,7 @@ def warp_run_to_fiducial_epispace(in_file: Path,
                                     input_image_type=0,
                                     default_value=0,
                                     float=True,
-                                    num_threads=16,
+                                    num_threads=num_threads,
                                     output_image=str(opf_thisTR)
                                     ).run()
         out_files.append(str(opf_thisTR))

@@ -6,6 +6,7 @@ import numpy as np
 from ants import (
     image_read,
     image_write,
+    from_numpy
 )
 from IPython.display import HTML
 from base64 import b64encode
@@ -35,6 +36,11 @@ def draw_images_niis(
     out_dir.mkdir(exist_ok=True, parents=True)
     if titles is None:
         titles = [nii.stem for nii in nii_list]
+    # Compute common width from all titles
+    titles = [str(t) for t in titles]
+    width = max(len(t) for t in titles) if titles else 0
+    norm_titles = [t.ljust(width) for t in titles]
+
     out_pngs = []
     for i,nii in enumerate(nii_list):
         out_png = out_dir / f"{nii.stem}_{str(i).zfill(2)}.png"
@@ -44,8 +50,15 @@ def draw_images_niis(
                                   overlay_alpha=overlay_alpha,
                                   title=titles[i])
         else:
-            image_read(str(nii)).plot(filename=str(out_png),
-                                      title=titles[i])
+            img = image_read(str(nii))
+            # If sum == 0, add a tiny offset
+            if img.sum() == 0:
+                arr = img.numpy()
+                offset = np.abs(arr.min())
+                arr = arr + offset
+                img = from_numpy(arr, origin=img.origin, spacing=img.spacing, direction=img.direction)
+            img.plot(filename=str(out_png), title=norm_titles[i])
+
         out_pngs.append(out_png)
     return out_pngs
 
@@ -196,15 +209,30 @@ def mp4_from_pngs(image_pngs,
     loop : int, optional
         Number of times the movie should loop, by default 1.
     """
-    img = cv2.imread(str(image_pngs[0]))
-    h, w, _ = img.shape
+    sizes = [cv2.imread(str(p)).shape[:2] for p in image_pngs]
+    h_max = max(h for h, w in sizes)
+    w_max = max(w for h, w in sizes)
+
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    video = cv2.VideoWriter(str(output_mp4), fourcc, fps, (w, h))
+    video = cv2.VideoWriter(str(output_mp4), fourcc, fps, (w_max, h_max))
     for png in image_pngs:
         img = cv2.imread(str(png))
-        video.write(img)
+        # pad image to largest im size 
+        img_padded = pad_to_size(img, w_max, h_max)
+        video.write(img_padded)
     video.release()
 
+def pad_to_size(img, target_w, target_h):
+    h, w = img.shape[:2]
+    top = (target_h - h) // 2
+    bottom = target_h - h - top
+    left = (target_w - w) // 2
+    right = target_w - w - left
+    return cv2.copyMakeBorder(
+        img, top, bottom, left, right,
+        borderType=cv2.BORDER_CONSTANT,
+        value=(255, 255, 255),  # white padding
+    )
 
 def play_video(filename):
     html = ''
