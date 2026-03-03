@@ -29,7 +29,13 @@ from nilearn.image import concat_imgs
 
 from sdcflows.transform import fmap_to_disp
 
-from ants.registration.interface import motion_correction
+# Newer ANTsPy: motion_correction exposed at top-level or via registration
+try:
+    from ants.registration.interface import motion_correction  # stable path in recent versions
+except ImportError:
+    # Fallbacks for newer/other layouts
+    from ants.registration.registration import motion_correction  # some versions
+        
 from aotprep.utils import *
 
 def no_nii_name(in_file, suffix="_mcf"):
@@ -343,7 +349,7 @@ def create_inplane_anat_prep_workflow(
 def create_se_fieldmap_workflow(
     name: str,
     topup_args: str = _TOPUP_ARGS,
-    pe_dir: str = "y",
+    bold_pe_dir: str = "y",
     readout_time: float = 0.0380145
 ):
     """create_se_fieldmap_workflow calculates a fieldmap from a pair of SE images using just topup
@@ -360,7 +366,7 @@ def create_se_fieldmap_workflow(
     input_node = pe.Node(
         IdentityInterface(
             fields=[
-                "APPA_files",
+                "fmap_files",
                 "masked_inplane_anat_file",
                 "output_directory",
             ]
@@ -379,53 +385,51 @@ def create_se_fieldmap_workflow(
     # nodes
     topup_node = pe.Node(interface=fsl.TOPUP(args=topup_args), name="topup")
     convert_fmap_node = pe.Node(interface=f2d_function, name="convert_fmap")
-    select_AP_node = pe.Node(interface=Select(), name="select_AP")
+    select_ref_node = pe.Node(interface=Select(), name="select_ref")
+    select_ref_node.inputs.index = 0
 
-    merge_SEs = pe.Node(interface=fsl.utils.Merge(dimension="t"), name="merge_SE")
+    merge_fmaps = pe.Node(interface=fsl.utils.Merge(dimension="t"), name="merge_fmaps")
 
     wrap_gre_node = pe.Node(wrap_function, name="wrap_function")
 
-    # pe_dir comes from the config, e.g. 'y'/'y-' mapped to 'j'/'j-'
-    base = pe_dir.rstrip('-')          # 'y' for both 'y' and 'y-'
-    is_neg = pe_dir.endswith('-')      # True if 'y-'
+    # first field in encoding should match bold_pe_dir, second field is the opposite
+    base = bold_pe_dir.rstrip('-')          # 'y' for both 'y' and 'y-'
+    is_neg = bold_pe_dir.endswith('-')      # True if 'y-'
 
     if is_neg:
         encoding = [base + '-', base]  # e.g. ['y-', 'y']  (first = negative, second = positive)
     else:
         encoding = [base, base + '-']  # e.g. ['y', 'y-']
+
     topup_node.inputs.encoding_direction = encoding
-    # topup_node.inputs.encoding_direction = [pe_dir, pe_dir + "-"]
     topup_node.inputs.readout_times = [readout_time, readout_time]
     topup_node.inputs.args = topup_args
 
-    select_AP_node.inputs.index = 0
-
-    convert_fmap_node.inputs.pe_dir = pe_dir.replace("y", "j")
+    convert_fmap_node.inputs.pe_dir = bold_pe_dir.replace("y", "j")
     convert_fmap_node.inputs.ro_time = readout_time
 
     # actual workflow
     # workflow connections
-    # se_workflow.connect(input_node, "APPA_files", se_prep_wf_f_node, "fieldmap_file")
-    se_workflow.connect(input_node, "APPA_files", merge_SEs, "in_files")
+    se_workflow.connect(input_node, "fmap_files", merge_fmaps, "in_files")
 
-    se_workflow.connect(merge_SEs, "merged_file", topup_node, "in_file")
+    se_workflow.connect(merge_fmaps, "merged_file", topup_node, "in_file")
     se_workflow.connect(topup_node, "out_field", convert_fmap_node, "fmap_nii")
 
-    se_workflow.connect(input_node, "APPA_files", select_AP_node, "inlist")
+    se_workflow.connect(input_node, "fmap_files", select_ref_node, "inlist")
 
     # datasink connections
     se_workflow.connect(input_node, "output_directory", datasink, "base_directory")
     se_workflow.connect(topup_node, "out_field", datasink, "topup_field")
     se_workflow.connect(topup_node, "out_corrected", datasink, "out_corrected")
-    se_workflow.connect(select_AP_node, "out", datasink, "moco_target")
-    se_workflow.connect(merge_SEs, "merged_file", datasink, "topup_nii")
+    se_workflow.connect(select_ref_node, "out", datasink, "moco_target")
+    se_workflow.connect(merge_fmaps, "merged_file", datasink, "topup_nii")
     se_workflow.connect(convert_fmap_node, "spatialimage", datasink, "initial_moving_transform")
 
     # outputs
     se_workflow.connect(topup_node, "out_field", output_node, "topup_field")
     se_workflow.connect(topup_node, "out_corrected", output_node, "out_corrected")
-    se_workflow.connect(select_AP_node, "out", output_node, "moco_target")
-    se_workflow.connect(merge_SEs, "merged_file", output_node, "topup_nii")
+    se_workflow.connect(select_ref_node, "out", output_node, "moco_target")
+    se_workflow.connect(merge_fmaps, "merged_file", output_node, "topup_nii")
     se_workflow.connect(convert_fmap_node, "spatialimage", output_node, "initial_moving_transform")
 
     return se_workflow

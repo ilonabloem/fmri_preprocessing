@@ -39,7 +39,10 @@ from aotprep.reg_wfs import *
 from aotprep.utils import *
 
 from fireants.io import Image, BatchedImages
-from fireants.registration import AffineRegistration, GreedyRegistration
+from fireants.registration.affine import AffineRegistration
+from fireants.registration.greedy import GreedyRegistration
+from fireants.registration.rigid import RigidRegistration
+from fireants.registration.syn import SyNRegistration
 
 class AOTSessionSpatialPreprocessing(object):
     """Class that takes a yaml config file and runs the preprocessing steps to calculate a spatial warp for every TR.
@@ -50,7 +53,8 @@ class AOTSessionSpatialPreprocessing(object):
                  config_file: Path,
                  subject: str = None,
                  session: str = None,
-                 task: str = None):
+                 task: str = None,
+                 n_cpus: int = None):
         """take config yaml and subject/session info"""
         self.config_file = config_file
         self.subject = subject

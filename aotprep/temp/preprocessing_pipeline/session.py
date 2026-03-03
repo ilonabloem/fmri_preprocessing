@@ -40,7 +40,10 @@ from aotprep.reg_wfs import *
 from aotprep.utils import *
 
 from fireants.io import Image, BatchedImages
-from fireants.registration import AffineRegistration, GreedyRegistration
+from fireants.registration.affine import AffineRegistration
+from fireants.registration.rigid import RigidRegistration
+from fireants.registration.syn import SyNRegistration
+from fireants.interpolator import fireants_interpolator
 
 class AOTSessionSpatialPreprocessing(object):
     """Class that takes a yaml config file and runs the preprocessing steps to calculate a spatial warp for every TR.
@@ -52,7 +55,7 @@ class AOTSessionSpatialPreprocessing(object):
                  subject: str = None,
                  session: str = None,
                  task: str = None,
-                 n_cpus: int | None = None):
+                 n_cpus: int = None):
         """take config yaml and subject/session info"""
         self.config_file = config_file
         self.subject = subject
@@ -106,7 +109,16 @@ class AOTSessionSpatialPreprocessing(object):
         self.func_temp_dir = self.temp_dir / self.subject / self.session / "func"
 
         self.output_dir = self.derivatives_dir / "aot_prep" / self.subject / self.session
-        self.ses_transform_dir = self.derivatives_dir / 'transforms' / self.subject / self.session
+        # Dedicated QA directory under derivatives outputs.
+        self.qa_dir = self.output_dir / "qa"
+        self.qa_log_dir = self.qa_dir / "logs"
+        # Captured terminal output (stdout/stderr) goes here.
+        self.terminal_log_dir = self.qa_log_dir / "runtime"
+        # Persistent transforms root (configured per system).
+        # This is where the pipeline stores all transforms needed to reproduce the final transform stage.
+        self.transforms_dir = Path(self.system_info.get('transforms_dir', self.derivatives_dir / 'transforms'))
+        self.ses_transform_dir = self.transforms_dir / self.subject / self.session
+
         self.fiducial_anatomy_dir = self.derivatives_dir / 'anat-7T' / self.subject / 'fiducial'
         self.freesurfer_dir = self.derivatives_dir / 'freesurfer'
         self.freesurfer_subject_dir = self.freesurfer_dir / self.subject
@@ -116,15 +128,376 @@ class AOTSessionSpatialPreprocessing(object):
         self.log_dir = self.derivatives_dir / 'logs' / self.subject / self.session
         self.log_file = self.log_dir / f"{self.subject}_{self.session}_aotprep.log"
 
-        for d in [self.func_temp_dir, self.fmap_temp_dir, self.anat_temp_dir, self.output_dir, self.ses_transform_dir, self.log_dir]:
+        self.output_dir = self.derivatives_dir / "aot_prep" / self.subject / self.session
+        # Dedicated QA directory under derivatives outputs.
+        self.qa_dir = self.output_dir / "qa"
+        self.qa_log_dir = self.qa_dir / "logs"
+        # Captured terminal output (stdout/stderr) goes here.
+        self.terminal_log_dir = self.qa_log_dir / "runtime"
+        # Persistent transforms root (configured per system).
+        # This is where the pipeline stores all transforms needed to reproduce the final transform stage.
+        self.transforms_dir = Path(self.system_info.get('transforms_dir', self.derivatives_dir / 'transforms'))
+        self.ses_transform_dir = self.transforms_dir / self.subject / self.session
+
+        # Persistent transform store (BIDS-like layout under transforms_dir)
+        # Goal: make final transform stage reproducible even if scratch temp is deleted.
+        self.session_transform_dir = self.transforms_dir / self.subject / self.session
+        self.session_transform_fmap_dir = self.session_transform_dir / 'fmap'
+        self.session_transform_func_dir = self.session_transform_dir / 'func'
+        self.session_transform_anat_dir = self.session_transform_dir / 'anat'
+        self.session_transform_session_dir = self.session_transform_dir / 'session'
+
+
+        for d in [
+            self.func_temp_dir,
+            self.fmap_temp_dir,
+            self.anat_temp_dir,
+            self.output_dir,
+            self.qa_dir,
+            self.qa_log_dir,
+            self.terminal_log_dir,
+            self.ses_transform_dir,
+            self.log_dir,
+        ]:
             if not d.exists():
                 d.mkdir(parents=True, exist_ok=True)
+        for d in [
+            self.session_transform_fmap_dir,
+            self.session_transform_func_dir,
+            self.session_transform_anat_dir,
+            self.session_transform_session_dir,
+        ]:
+            d.mkdir(parents=True, exist_ok=True)
         for d in ['anat', 'fmap', 'func']:
             if not (self.output_dir / d).exists():
                 (self.output_dir / d).mkdir(parents=True, exist_ok=True)
+        
 
-        self.gnl_epi_file = self.gnl_dir / self.subject / self.session / "func" / f"{self.subject}_{self.session}_task-{self.task}_run-01_bold_warp-itk.nii.gz"
+        self.gnl_epi_file = self.gnl_dir / self.subject / self.session / "func" / f"{self.subject}_{self.session}_{self.task}_run-1_bold_warp-itk.nii.gz"
+    
+    # -----------------------------
+    # Persistent transforms helpers
+    # -----------------------------
+    def _safe_copy(self, src: Path, dst: Path) -> None:
+        """Copy a file to dst (creating parents)."""
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
 
+    def _stored_grad_nlin_tf(self) -> Path:
+        return self.session_transform_session_dir / 'grad_nlin' / Path(self.gnl_epi_file).name
+
+    def _ensure_grad_nlin_tf(self) -> Path:
+        """Ensure session-level grad_nlin ITK warp is present in persistent store."""
+        dst = self._stored_grad_nlin_tf()
+        if dst.exists():
+            return dst
+
+        src = Path(self.gnl_epi_file)
+        if not src.exists():
+            gnl_func_dir = src.parent
+            candidates = []
+            try:
+                if gnl_func_dir.exists():
+                    candidates = sorted(
+                        gnl_func_dir.glob(
+                            f"{self.subject}_{self.session}_task-*_run-*_bold_warp-itk.nii.gz"
+                        )
+                    )
+            except Exception:
+                candidates = []
+            raise FileNotFoundError(
+                "Missing gradient-nonlinearity ITK warp. "
+                f"Expected: {src}. "
+                f"Searched dir: {gnl_func_dir}. "
+                f"Found candidates (first 5): {candidates[:5]}"
+            )
+
+        self.logger.info(f"[transforms] Storing grad_nlin warp -> {dst}")
+        self._safe_copy(src, dst)
+        return dst
+
+    def _stored_inplane2fiducial_tf(self) -> Path:
+        return self.session_transform_anat_dir / f"{self.subject}_{self.session}_inplane2fiducial.txt"
+
+    def _ensure_inplane2fiducial_tf(self) -> Path:
+        """Ensure session-level inplane->fiducial ANTs transform exists in persistent store."""
+        dst = self._stored_inplane2fiducial_tf()
+        if dst.exists():
+            return dst
+
+        src_candidates = [
+            self.output_dir / 'anat' / f"{self.subject}_{self.session}_inplane2fiducial.txt",
+            self.ses_transform_dir / f"{self.subject}_{self.session}_inplane2fiducial.txt",
+        ]
+        for src in src_candidates:
+            if src.exists():
+                self.logger.info(f"[transforms] Storing inplane2fiducial -> {dst}")
+                self._safe_copy(src, dst)
+                return dst
+
+        raise FileNotFoundError(
+            "Missing required session-level inplane2fiducial transform. Expected one of: "
+            + ", ".join(str(p) for p in src_candidates)
+        )
+
+    def _stored_topup_disp_field(self, block: str, se_ap_filename: str) -> Path:
+        return self.session_transform_fmap_dir / block / 'topup' / 'initial_moving_transform' / se_ap_filename
+
+    def _sync_topup_transforms_to_store(self) -> None:
+        """Copy required topup/SDC transforms (block-level) into persistent store."""
+        for block, files in self.sdc_block_files.items():
+            src = (
+                self.fmap_temp_dir
+                / f'{block}'
+                / 'topup'
+                / 'initial_moving_transform'
+                / files['fmap_se_AP_file'][0].name.replace('.nii.gz', '_mcf_mean_corrected_merged_field_disp.nii.gz')
+            )
+            dst = self._stored_topup_disp_field(block, src.name)
+            if not dst.exists():
+                if not src.exists():
+                    raise FileNotFoundError(f"Missing topup initial_moving_transform (disp field): {src}")
+                self.logger.info(f"[transforms] Storing topup disp field ({block}) -> {dst}")
+                self._safe_copy(src, dst)
+
+    def _stored_moco_dir(self) -> Path:
+        return self.session_transform_func_dir / 'moco'
+
+    def _sync_moco_transforms_to_store(self) -> None:
+        """Copy motion-correction .mat transforms into persistent store."""
+        src_dir = self.func_temp_dir / 'moco_transforms'
+        if not src_dir.exists():
+            raise FileNotFoundError(f"Missing moco transforms folder: {src_dir}")
+
+        dst_dir = self._stored_moco_dir()
+        dst_dir.mkdir(parents=True, exist_ok=True)
+
+        mats = sorted(src_dir.glob('*.mat'))
+        if not mats:
+            raise FileNotFoundError(f"No MCFLIRT .mat files found in {src_dir}")
+
+        copied = 0
+        for mf in mats:
+            # Ensure BIDS-like label for moco transforms: add desc-moco before suffix.
+            # Example: *_bold_itk-unwarped_mcf_MAT_0000.mat -> *_desc-moco_bold_itk-unwarped_mcf_MAT_0000.mat
+            dst_name = mf.name
+            if '_desc-' not in dst_name and '_bold' in dst_name:
+                dst_name = dst_name.replace('_bold', '_desc-moco_bold', 1)
+
+            dst = dst_dir / dst_name
+            if not dst.exists():
+                self._safe_copy(mf, dst)
+                copied += 1
+        self.logger.info(f"[transforms] MCFLIRT mats stored: {copied} new files")
+
+    def _stored_fireants_warp(self, raw_bold_filename: str) -> Path:
+        # use config to see what registration to use:
+        mode = self.config['reg']['fmap2inplane_transform']
+        
+        if mode == "rigid":
+            suffix = "_warped_rigid_ants.txt"
+        elif mode == "affine":
+            suffix = "_warped_affine_ants.txt"
+        elif mode == "syn":
+            suffix = "_warped_ants-wf.nii.gz"
+        
+        return self.session_transform_func_dir / 'fireants' / raw_bold_filename.replace(
+                '.nii.gz', suffix # modified check if works..
+            )
+
+    def _sync_fireants_transforms_to_store(self) -> None:
+        """Copy per-run FireANTs warpfields into persistent store."""
+        for block, files in self.sdc_block_files.items():
+            for i, _ff in enumerate(files["func_files"]):
+                src = (
+                    self.fmap_temp_dir
+                    / f'topup2gre_{block}_{i}'
+                    / 'SE_to_inplane_image'
+                    / 'ants.txt' # modified check if works
+                )
+                if not src.exists():
+                    raise FileNotFoundError(f"Missing FireANTs warpfield: {src}")
+
+                raw_in_file = self.raw_sdc_block_files[block]['func_files'][i]
+                dst = self._stored_fireants_warp(Path(raw_in_file).name)
+                if not dst.exists():
+                    self.logger.info(f"[transforms] Storing FireANTs warp ({block} idx={i}) -> {dst}")
+                    self._safe_copy(src, dst)
+
+    def _preflight_transform_store(self) -> None:
+        """Check that persistent store contains the required transforms for final stage."""
+        missing: list[Path] = []
+
+        # Session-level
+        _ = self._ensure_inplane2fiducial_tf()
+        _ = self._ensure_grad_nlin_tf()
+
+        # Block/run-level
+        for block, files in self.raw_sdc_block_files.items():
+            se_name = self.sdc_block_files[block]['fmap_se_PA_file'][0].name.replace(
+                '.nii.gz', '_mcf_mean_corrected_merged_field_disp.nii.gz'
+            )
+            topup_dst = self._stored_topup_disp_field(block, se_name)
+            if not topup_dst.exists():
+                missing.append(topup_dst)
+
+            for in_file in files['func_files']:
+                fw = self._stored_fireants_warp(Path(in_file).name)
+                if not fw.exists():
+                    missing.append(fw)
+
+                moco_dir = self._stored_moco_dir()
+                raw_name = Path(in_file).name
+                desc_name = raw_name.replace('_bold', '_desc-moco_bold', 1) if '_bold' in raw_name else raw_name
+                moco_0000_new = moco_dir / desc_name.replace('.nii.gz', '_itk-unwarped_mcf_MAT_0000.mat')
+                moco_0000_old = moco_dir / raw_name.replace('.nii.gz', '_itk-unwarped_mcf_MAT_0000.mat')
+                if not (moco_0000_new.exists() or moco_0000_old.exists()):
+                    # Report the new expected filename (more BIDS-like) as the missing item.
+                    missing.append(moco_0000_new)
+
+        if missing:
+            raise FileNotFoundError(
+                "Persistent transforms missing for final transform stage. "
+                "Run stages 'sdc' -> 'moco' -> 'sdc2inplane' and then 'transforms_save'. "
+                f"Missing (first 10): {missing[:10]}"
+            )
+
+    def _transforms_save_done(self) -> bool:
+        try:
+            self._preflight_transform_store()
+            return True
+        except Exception:
+            return False
+
+    def run_transforms_save(self) -> None:
+        """Persist all transforms needed by the final transform stage."""
+        self.logger.info("[transforms_save] Syncing transforms into persistent store")
+        self._ensure_inplane2fiducial_tf()
+        self._ensure_grad_nlin_tf()
+        self._sync_topup_transforms_to_store()
+        self._sync_moco_transforms_to_store()
+        self._sync_fireants_transforms_to_store()
+        self._preflight_transform_store()
+
+    def _select_gpu_with_most_free_memory(self) -> None:
+        """Pick the GPU with the most free VRAM for the upcoming FireANTs stage.
+
+        This sets `CUDA_VISIBLE_DEVICES` to a single GPU index, so downstream CUDA code
+        (e.g. torch/fireants) uses that device.
+
+        Safe no-op when:
+          - CUDA_VISIBLE_DEVICES is already set
+          - nvidia-smi is unavailable
+          - parsing fails
+        """
+        existing = os.environ.get('CUDA_VISIBLE_DEVICES')
+        if existing is not None and str(existing).strip() != "":
+            # Respect user/job scheduler pinning.
+            self.logger.info(f"CUDA_VISIBLE_DEVICES already set to '{existing}'. Not overriding GPU selection.")
+            return
+
+        try:
+            # Free memory in MiB, one line per GPU.
+            out = subprocess.check_output(
+                [
+                    'nvidia-smi',
+                    '--query-gpu=memory.free',
+                    '--format=csv,noheader,nounits',
+                ],
+                text=True,
+            )
+        except FileNotFoundError:
+            self.logger.warning("nvidia-smi not found; cannot auto-select GPU. Proceeding with default device.")
+            return
+        except Exception as e:
+            self.logger.warning(f"Failed to query GPUs via nvidia-smi ({e}); proceeding with default device.")
+            return
+
+        try:
+            free_mib = [int(line.strip()) for line in out.splitlines() if line.strip()]
+        except Exception as e:
+            self.logger.warning(f"Could not parse nvidia-smi output for free VRAM ({e}); proceeding with default device.")
+            return
+
+        if not free_mib:
+            self.logger.warning("nvidia-smi returned no GPUs; proceeding with default device.")
+            return
+
+        best_idx = max(range(len(free_mib)), key=lambda i: free_mib[i])
+        os.environ['CUDA_DEVICE_ORDER'] = os.environ.get('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+        os.environ['CUDA_VISIBLE_DEVICES'] = str(best_idx)
+        self.logger.info(f"Auto-selected GPU {best_idx} (free VRAM={free_mib[best_idx]} MiB): set CUDA_VISIBLE_DEVICES={best_idx}")
+
+        # Best-effort: if torch is already imported/available, pin to device 0 (the only visible one).
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.set_device(0)
+        except Exception:
+            pass
+
+    def _release_gpu_memory(self) -> None:
+        """Best-effort GPU memory release.
+
+        Intended to be called at the end of the se2gre stage to reduce peak VRAM
+        pressure before later stages.
+        """
+        try:
+            gc.collect()
+        except Exception:
+            pass
+
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                # Helps with inter-process cached allocations in some setups.
+                try:
+                    torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+        except Exception:
+            # No torch, or CUDA not available: nothing to do.
+            return
+        
+    def _default_epi_space(self) -> str:
+        """Return the configured EPI-space folder name (e.g. 'epi_1.25mm')."""
+        epi_res = self.config["epi"][self.config["epi"]["preproc_resolution"]][0]
+        return f"epi_{epi_res}mm"
+
+    def _epi_space_from_resolution_name(self, resolution: Optional[str]) -> str:
+        """Map a config resolution entry name to an EPI-space folder name.
+
+        Args:
+            resolution: Name of a resolution entry under cfg['epi'] (e.g.
+                'high_resolution', 'medium_resolution', 'low_resolution',
+                'super_low_resolution'). If None, uses cfg['epi']['preproc_resolution'].
+
+        Returns:
+            EPI-space folder name like 'epi_1.25mm'.
+        """
+        if resolution is None:
+            return self._default_epi_space()
+
+        epi_cfg = self.config.get('epi', {})
+        if resolution not in epi_cfg:
+            known = [k for k in epi_cfg.keys() if k.endswith('_resolution')]
+            raise KeyError(
+                f"Unknown epi resolution '{resolution}'. Expected a key under cfg['epi'] like one of: {known}."
+            )
+
+        res_entry = epi_cfg[resolution]
+        if not isinstance(res_entry, (list, tuple)) or len(res_entry) < 1:
+            raise ValueError(
+                f"cfg['epi']['{resolution}'] must be a list/tuple like [1.25, 1.25, 1.25]; got: {res_entry!r}"
+            )
+
+        epi_res = res_entry[0]
+        return f"epi_{epi_res}mm"
+        
     def _set_logger(self):
         """Set up the logger."""
 
@@ -239,13 +612,32 @@ class AOTSessionSpatialPreprocessing(object):
         except Exception:
             return False
 
+    def _should_recompute_stage(self, stage_name: str, recompute: bool, recompute_stages: Optional[set[str]]) -> bool:
+        """Return True if this stage should be forced to recompute.
+
+        Notes:
+            - When forced, we ignore the *_done() checks.
+            - We do NOT delete existing outputs; we simply rerun the stage.
+              Some outputs will be overwritten (same filenames), while others may accumulate.
+        """
+        if not recompute:
+            return False
+        if not recompute_stages:
+            return True
+        if stage_name in recompute_stages:
+            return True
+        # Convenience: allow specifying just "transform" to match any transform_* stage.
+        if stage_name.startswith('transform_') and 'transform' in recompute_stages:
+            return True
+        return False
+
     def run_all_stages(self):
         """Run all stages in order with per-stage logging and skip if outputs already exist."""
         stages = [
             ("anat", self._anat_done, self.run_gre_anat_preprocessing),
             ("sdc", self._sdc_done, self.run_sdc),
             ("moco", self._moco_done, self.run_moco),
-            ("se2gre", self._se2gre_done, self.run_sdc_coreg),
+            ("se2gre", self._se2gre_done, self.run_sdc_coreg), ### NEEDS TO BE UPDATED
             ("transform_epi_1.7mm", lambda: self._transform_done('epi_1.7mm'), lambda: self.run_concatenate_and_transform(epi_space='epi_1.7mm')),
         ]
 
@@ -491,68 +883,13 @@ class AOTSessionSpatialPreprocessing(object):
         self.session_anat_gre = self.output_dir / 'anat' / session_anat_gre_fn
         self.logger.debug(f"GRE inplane anat processed; results in {self.session_anat_gre}")
 
-
-
-    # def run_gre_anat_registration(self):
-    #      # the following determines which fiducial anatomy is used as a coregistration target for this session.
-    #      fiducial_anatomy_registration_files = [self.fiducial_anatomy_dir / f.format(subject=self.subject) for f in self.config['anat']['fiducial_anatomies']]
-    #      # fiducial_anatomy_masks = [self.fiducial_anatomy_dir / self.config['anat']['fiducial_mask'].format(subject=self.subject)
-    #      #                                 for contrast in range(len(fiducial_anatomy_registration_files))]
-    #      if not hasattr(self, 'session_anat_gre'):
-    #          self.session_anat_gre = self.output_dir / 'anat' / self.inplane_anat_file.name.replace('.nii.gz', '_corrected.nii.gz')
-    #      self.logger.info(f"Starting registration of GRE inplane anatomy to fiducial anatomy using BBregister")
-    #      # self.logger.debug(f"Using files: {pprint.pformat([fiducial_anatomy_registration_files, self.session_anat_gre])}")
-    #      assert (self.output_dir / 'anat' / f'{self.subject}_{self.session}_register.lta').exists(), \
-    #          f"BBRegister file {self.output_dir / 'anat' / f'{self.subject}_{self.session}_register.lta'} does not exist"
-
-    #      bbregister = fs.BBRegister()
-    #      bbregister.inputs.subject_id = self.subject
-    #      bbregister.inputs.subjects_dir = self.freesurfer_dir
-    #      bbregister.inputs.source_file = self.session_anat_gre
-    #      bbregister.inputs.init_reg_file = self.output_dir / 'anat' / f'{self.subject}_{self.session}_register.lta'
-    #      bbregister.inputs.contrast_type = 't2'
-    #      bbregister.inputs.epi_mask = True
-    #      bbregister.inputs.out_fsl_file = self.ses_transform_dir / "session2fiducial_bbreg-fsl.mat"
-    #      bbregister.inputs.registered_file = self.output_dir / 'anat' / "session_in_fiducial.nii.gz"
-    #      bbregister.run()
-
-    #      invt = fsl.ConvertXFM()
-    #      invt.inputs.in_file = self.ses_transform_dir / "session2fiducial_bbreg-fsl.mat"
-    #      invt.inputs.out_file = self.ses_transform_dir / "fiducial2session_bbreg-fsl.mat"
-    #      invt.inputs.invert_xfm = True
-    #      invt.run()
-
-    #      nt.LinearTransformsMapping.from_filename(
-    #          self.ses_transform_dir / "session2fiducial_bbreg-fsl.mat", fmt='fsl', reference=fiducial_anatomy_registration_files[0], moving=self.session_anat_gre
-    #          ).to_filename(self.ses_transform_dir / "session2fiducial_bbreg-ants.txt", fmt='ants')
-    #      nt.LinearTransformsMapping.from_filename(
-    #          self.ses_transform_dir / "fiducial2session_bbreg-fsl.mat", fmt='fsl', reference=self.session_anat_gre, moving=fiducial_anatomy_registration_files[0]
-    #          ).to_filename(self.ses_transform_dir / "fiducial2session_bbreg-ants.txt", fmt='ants')
-
-    #      self.all_anatomies_in_session = [str(self.session_anat_gre)]
-    #      for i in range(len(self.config['anat']['anatomies_to_spaces'])):
-    #          atf = pe.Node(interface=ApplyTransforms(), name="ApplyTransforms")
-    #          atf.inputs.dimension = 3
-    #          atf.inputs.input_image = self.fiducial_anatomy_dir / self.config['anat']['anatomies_to_spaces'][i].format(subject=self.subject)
-    #          atf.inputs.reference_image = self.session_anat_gre
-    #          atf.inputs.transforms = str(self.ses_transform_dir / "fiducial2session_bbreg-ants.txt")
-    #          atf.inputs.output_image = str(self.output_dir / 'anat' / self.config['anat']['anatomies_to_spaces'][i].format(subject=self.subject).replace('.nii.gz', '_in_session.nii.gz'))
-    #          atf.inputs.interpolation = 'LanczosWindowedSinc'
-    #          atf.inputs.num_threads = 40
-    #          atf.run()
-    #          self.all_anatomies_in_session.append(atf.inputs.output_image)
-    #      make_mov(image_files=self.all_anatomies_in_session,
-    #          opf=self.log_dir / "anat" / "fiducialanats_in_session.mp4")
-
-    #      self.logger.info(f"Finished registration of GRE inplane anatomy to fiducial anatomy.")
-    #      self.logger.debug(f"Created files in session space: {self.all_anatomies_in_session}")
-
     def run_sdc(self):
         # se_prep_wfs = []
         if not hasattr(self, 'session_anat_gre'):
             self.session_anat_gre = self.output_dir / 'anat' / self.inplane_anat_file.name.replace('.nii.gz', '_corrected.nii.gz')
         self.logger.debug(f"SDC calculations starting")
 
+        # For each fieldmap scan: do moco, n4 bias correction, brain extraction and average across TRs
         output_niis = []
         for block, files in self.sdc_block_files.items():
             for pe_dir in ["AP", "PA"]:
@@ -578,32 +915,53 @@ class AOTSessionSpatialPreprocessing(object):
 
         # restart the output nifti list
         output_niis = []
+        bold_pe = self.sdc_pars["pe_dir"]
+
         for block, files in self.sdc_block_files.items():
-            
-            APPA_files = [
-                p if p.endswith('_mcf_mean_corrected.nii.gz')
-                else p.replace('.nii.gz', '_mcf_mean_corrected.nii.gz')
-                for p in [
-                    str(self.fmap_temp_dir / f'{block}_{pe_dir}' / 'nu_file' / files[f'fmap_se_{pe_dir}_file'][0].name)
-                    for pe_dir in ["AP", "PA"]
-                ]
+             
+            # AP SE assumed 'y', PA SE assumed 'y-'
+            fmap_images = [
+                {"label": "AP", "file": files["fmap_se_AP_file"][0], "pe": "y"},
+                {"label": "PA", "file": files["fmap_se_PA_file"][0], "pe": "y-"},
+            ]
+
+            # Order so first matches BOLD PE, second is opposite
+            fmap_images_sorted = sorted(
+                fmap_images,
+                key=lambda d: d["pe"] != bold_pe
+            )
+
+            fmap_files_ordered = [
+                (
+                    str(self.fmap_temp_dir / f"{block}_{d['label']}" / "nu_file" / d["file"].name)
+                    if d["file"].name.endswith("_mcf_mean_corrected.nii.gz")
+                    else str(self.fmap_temp_dir / f"{block}_{d['label']}" / "nu_file" /
+                            d["file"].name.replace(".nii.gz", "_mcf_mean_corrected.nii.gz"))
+                )
+                for d in fmap_images_sorted
             ]
 
             topup_wf = create_se_fieldmap_workflow(
                 name=f"{block}_topup",
-                pe_dir=self.sdc_pars["pe_dir"],
+                bold_pe_dir=self.sdc_pars["pe_dir"],
                 readout_time=self.sdc_pars["readout_time"]
             )
             # Run under shared temp directory
             topup_wf.base_dir = str(self.fmap_temp_dir)
 
-            topup_wf.inputs.inputspec.APPA_files = APPA_files
+            topup_wf.inputs.inputspec.fmap_files = fmap_files_ordered
             topup_wf.inputs.inputspec.masked_inplane_anat_file = self.session_anat_gre
             topup_wf.inputs.inputspec.output_directory = str(self.fmap_temp_dir / block / 'topup')
-            self.logger.debug(f"SDC block {block} running on files {files}")
+            self.logger.debug(f"SDC block {block} running on files {fmap_files_ordered}")
 
             topup_wf.run('MultiProc', plugin_args={'n_procs': self.system_info['n_cpus']})
-            output_niis.append(self.fmap_temp_dir / f'{block}' / 'topup' / 'out_corrected' / files[f'fmap_se_AP_file'][0].name.replace('.nii.gz', '_mcf_mean_corrected_merged_corrected.nii.gz'))
+
+            # visualize the corrected SE image that matches BOLD PE dir
+            tmp_fmap = fmap_images_sorted[0]["file"] 
+            output_niis.append(
+                self.fmap_temp_dir / f'{block}' / 'topup' / 'out_corrected' / 
+                tmp_fmap.name.replace('.nii.gz', '_mcf_mean_corrected_merged_corrected.nii.gz')
+                )
 
         # take first TR to visualize images after topup
         output_niis_1 = [Path(str(opni).replace(".nii.gz", "_1.nii.gz")) for opni in output_niis]
@@ -729,84 +1087,29 @@ class AOTSessionSpatialPreprocessing(object):
 
         # run
         moco_wf.run('MultiProc', plugin_args={'n_procs': self.system_info['n_cpus']})
+    
+    def run_sdc_coreg(self):
+        """Run the lean SE->inplane registration.
 
-    def run_antsfire_sdc_coreg(self):
-        """run_antsfire_sdc_coreg runs the antsfire coregistration to the session inplane GRE T2* image.
+        This version removes the ANTs-based create_se2gre_fieldmap_workflow and instead:
+          1) Applies the topup initial moving transform (from the SDC stage) to the moco mean
+                    2) Runs FireANTs rigid -> affine -> SyN to the GRE inplane
+          3) Exports the FireANTs SyN warpfield in ANTs format for downstream concatenation
         """
 
-        self.logger.debug(f"Running antsfire coregistration with session inplane GRE T2*")
+        def _rigid_matrix(reg_obj):
+            """Return a 4x4 matrix tensor for rigid registration across fireants versions."""
+            if hasattr(reg_obj, "get_rigid_matrix"):
+                return reg_obj.get_rigid_matrix().detach()
+            if hasattr(reg_obj, "get_affine_matrix"):
+                return reg_obj.get_affine_matrix().detach()
+            raise AttributeError(
+                "RigidRegistration object has neither get_rigid_matrix() nor get_affine_matrix()."
+            )
 
         (self.fmap_temp_dir / 'topup2gre').mkdir(exist_ok=True)
         (self.fmap_temp_dir / 'topup2gre_check').mkdir(exist_ok=True)
-        output_niis = []
-        target_anat = str(self.anat_temp_dir / 'gre' / 'nu' / self.inplane_anat_file.name.replace('.nii.gz', '_corrected.nii.gz'))
-        # target_mask = str(self.anat_temp_dir / 'gre' / 'masked_file' / self.inplane_anat_file.name.replace('.nii.gz', '_corrected_brain.nii.gz'))
 
-        target_batch = BatchedImages([Image.load_file(target_anat)])
-        for block, files in self.sdc_block_files.items():
-            for i, ff in enumerate(files["func_files"]):
-                moving_file = str(self.func_temp_dir /  'moco_mean_n4_imgs' / ff.name.replace('.nii.gz', '_mcf_mean_corrected.nii.gz'))
-                imt = str(self.fmap_temp_dir / f'{block}' / 'topup' / 'initial_moving_transform' / files[f'fmap_se_AP_file'][0].name.replace('.nii.gz', '_mcf_mean_corrected_merged_field_disp.nii.gz'))
-                new_moving_file = self.fmap_temp_dir / f'topup2gre_{block}_{i}' / ff.name.replace('.nii.gz', '_tf.nii.gz')
-                self.logger.debug(f"Running ants apply transforms for {moving_file} with {imt} to {new_moving_file}")
-                ApplyTransforms(
-                    input_image=moving_file,
-                    reference_image=target_anat,
-                    transforms=[imt],
-                    output_image=str(new_moving_file),
-                    interpolation='LanczosWindowedSinc',
-                    num_threads=self.system_info['n_cpus']).run()
-                moving_batch = target_batch = BatchedImages([Image.load_file(new_moving_file)])
-                aff_cfg = self.sdc_config["fireants_se2inplane_per_run"]['Affine']
-                self.logger.debug(f"Running fireants affine reg for {target_batch} and {moving_batch}")
-                affine = AffineRegistration(scales=aff_cfg['scales'],
-                                            iterations=aff_cfg['iterations'],
-                                            fixed_images=target_batch,
-                                            moving_images=moving_batch,
-                                            optimizer=aff_cfg['optim'],
-                                            tolerance=aff_cfg['tolerance'],
-                                            optimizer_lr=aff_cfg['lr'],
-                                            cc_kernel_size=aff_cfg['cc_kernel_size'])
-                aff_tf_imgs = affine.optimize(save_transformed=True)
-                grd_cfg = self.sdc_config["fireants_se2inplane_per_run"]['Greedy']
-                self.logger.debug(f"Running fireants greedy reg for {target_batch} and {moving_batch}")
-                reg = GreedyRegistration(scales=grd_cfg['scales'],
-                                        iterations=grd_cfg['iterations'],
-                                        fixed_images=target_batch,
-                                        moving_images=moving_batch,
-                                        cc_kernel_size=grd_cfg['cc_kernel_size'],
-                                        deformation_type=grd_cfg['deformation_type'],
-                                        smooth_grad_sigma=grd_cfg['smooth_grad_sigma'],
-                                        tolerance=grd_cfg['tolerance'],
-                                        optimizer=grd_cfg['optim'],
-                                        optimizer_lr=grd_cfg['lr'],
-                                        init_affine=affine.get_affine_matrix().detach())
-                reg.optimize(save_transformed=False)
-                moved = reg.evaluate(target_batch, moving_batch)
-
-                im_in = nb.load(target_anat)
-                nb.Nifti1Image(moved.detach().cpu().numpy().squeeze().T,
-                                        affine=im_in.affine,
-                                        header=im_in.header
-                            ).to_filename(str(new_moving_file).replace('.nii.gz', '_warped.nii.gz'))
-                reg.save_as_ants_transforms(str(new_moving_file).replace('.nii.gz', '_warpfield-ants.nii.gz'))
-
-                output_niis.append(Path(str(new_moving_file).replace('.nii.gz', '_warped.nii.gz')))
-
-        # diagnostic images
-        draw_images_niis(output_niis,
-                        out_dir=self.log_dir / 'topup2gre_check')
-        mp4_from_pngs(sorted(list((self.log_dir / 'topup2gre_check').glob('*.png'))),
-                            output_mp4=self.log_dir / 'topup2gre_check' / f'{self.subject}_{self.session}_topup2gre_check_{self.subject}_{self.session}.mp4')
-
-
-
-    def run_sdc_coreg(self):
-        (self.fmap_temp_dir / 'topup2gre').mkdir(exist_ok=True)
-        (self.fmap_temp_dir / 'topup2gre_check').mkdir(exist_ok=True)
-
-        # target_anat = str(self.output_dir / 'anat' / self.config['anat']['fiducial_anatomies'][0].format(subject=self.subject).replace('.nii.gz', '_in_session.nii.gz'))
-        # target_mask = str(self.output_dir / 'anat' / self.config['anat']['fiducial_mask'].format(subject=self.subject).replace('.nii.gz', '_in_session.nii.gz'))
         anat_path = self.anat_temp_dir / 'gre' / 'nu' / self.inplane_anat_file.name.replace('.nii.gz', '_corrected.nii.gz')
         brain_path = self.anat_temp_dir / 'gre' / 'masked_file' / self.inplane_anat_file.name.replace('.nii.gz', '_corrected_brain.nii.gz')
         if not anat_path.exists() or not brain_path.exists():
@@ -816,84 +1119,244 @@ class AOTSessionSpatialPreprocessing(object):
                 f"anat: {anat_path} (exists={anat_path.exists()}), "
                 f"brain: {brain_path} (exists={brain_path.exists()})"
             )
-        # target_batch = BatchedImages([Image.load_file(target_anat)])
-        target_anat = str(anat_path)
-        target_mask = str(brain_path)
+
+        target_anat = str(brain_path) # use masked inplane
+        target_batch = BatchedImages([Image.load_file(target_anat)])
         output_niis = [Path(target_anat)]
 
         for block, files in self.sdc_block_files.items():
-
             for i, ff in enumerate(files["func_files"]):
+                
+                # Input: moco mean (already used as target in older pipeline)
+                moving_file = str(self.func_temp_dir / 'moco_mean_n4_masked_imgs' / ff.name.replace('.nii.gz', '_mcf_mean_corrected_masked.nii.gz'))
+                # moving_file = str(self.func_temp_dir / 'moco_mean_n4_imgs' / ff.name.replace('.nii.gz', '_mcf_mean_corrected.nii.gz'))
 
-                topup2gre_wf = create_se2gre_fieldmap_workflow(
-                    name=f"{block}_{i}_topup2gre_ants",
-                    ants_settings_dict=self.sdc_config["ants_se2inplane_per_run"]
+                # Topup initial moving transform from SDC stage
+                ## HARDCODED PE_DIR
+                imt = str(
+                    self.fmap_temp_dir
+                    / f'{block}'
+                    / 'topup'
+                    / 'initial_moving_transform'
+                    / files['fmap_se_PA_file'][0].name.replace('.nii.gz', '_mcf_mean_corrected_merged_field_disp.nii.gz')
                 )
-                # Run under shared temp directory
-                topup2gre_wf.base_dir = str(self.fmap_temp_dir)
 
-                topup2gre_wf.inputs.inputspec.moco_target = str(self.func_temp_dir /  'moco_mean_n4_imgs' / ff.name.replace('.nii.gz', '_mcf_mean_corrected.nii.gz'))
-                topup2gre_wf.inputs.inputspec.initial_moving_transform = str(self.fmap_temp_dir / f'{block}' / 'topup' / 'initial_moving_transform' / files[f'fmap_se_AP_file'][0].name.replace('.nii.gz', '_mcf_mean_corrected_merged_field_disp.nii.gz'))
-                topup2gre_wf.inputs.inputspec.masked_inplane_anat_file = target_anat
-                topup2gre_wf.inputs.inputspec.inplane_anat_file_mask = target_mask
+                # Output folder layout (keeps compatibility with downstream concatenation)
+                out_base = self.fmap_temp_dir / f'topup2gre_{block}_{i}'
+                se2inplane_dir = out_base / 'SE_to_inplane_image'
+                se2inplane_dir.mkdir(parents=True, exist_ok=True)
 
-                topup2gre_wf.inputs.inputspec.output_directory = str(self.fmap_temp_dir / f'topup2gre_{block}_{i}')
-                # output_niis.append(self.fmap_temp_dir / f'topup2gre_{block}_{i}' / 'SE_to_inplane_image' / 'transform_Warped.nii.gz')
-                topup2gre_wf.run()
-                out_file = self.fmap_temp_dir / f'topup2gre_{block}_{i}' / 'SE_to_inplane_image' / 'transform_Warped.nii.gz'
+                # Step A: apply topup initial moving transform (pre-warp into a better starting space)
+                out_file = str(se2inplane_dir / ff.name.replace('itk-unwarped.nii.gz', 'warped.nii.gz'))
+                self.logger.info(f"[se2gre] Use moco_mean_n4_imgs moving_file for {block} idx={i}")
+                ApplyTransforms(
+                    input_image=moving_file,
+                    reference_image=target_anat,
+                    transforms=[imt],
+                    output_image=str(out_file),
+                    interpolation='LanczosWindowedSinc',
+                    num_threads=80,
+                ).run()
+                moving_batch = BatchedImages([Image.load_file(str(out_file))])
 
-                self.logger.info(f"[non_fireants] Finished ANTs SE->GRE coreg for {block}_{i} (no Fireants)")
+                # Step B: FireANTs rigid
+                rigid_cfg = self.sdc_config["fireants_se2inplane_per_run"].get('Rigid')
+                if rigid_cfg is None:
+                    rigid_cfg = self.sdc_config["fireants_se2inplane_per_run"]['Affine']
+                    self.logger.warning(
+                        "[se2gre] Config missing sdc.fireants_se2inplane_per_run.Rigid; reusing Affine settings for Rigid stage"
+                    )
+                if RigidRegistration is None:
+                    raise ImportError(
+                        "RigidRegistration is not available in the installed 'fireants' package. "
+                        "Install a fireants version that provides RigidRegistration."
+                    )
+                self.logger.info(f"[se2gre] Running FireANTs rigid for {block} idx={i}")
+                try:
+                    rigid = RigidRegistration(
+                        scales=rigid_cfg['scales'],
+                        iterations=rigid_cfg['iterations'],
+                        fixed_images=target_batch,
+                        moving_images=moving_batch,
+                        optimizer=rigid_cfg.get('optim', 'Adam'),
+                        optimizer_lr=rigid_cfg.get('lr', 3e-4),
+                        cc_kernel_size=rigid_cfg.get('cc_kernel_size', 5),
+                        tolerance=rigid_cfg.get('tolerance', 1e-8),
+                    )
+                except TypeError:
+                    rigid = RigidRegistration(
+                        scales=rigid_cfg['scales'],
+                        iterations=rigid_cfg['iterations'],
+                        fixed_images=target_batch,
+                        moving_images=moving_batch,
+                        optimizer=rigid_cfg.get('optim', 'Adam'),
+                        optimizer_lr=rigid_cfg.get('lr', 3e-4),
+                        cc_kernel_size=rigid_cfg.get('cc_kernel_size', 5),
+                    )
+                rigid.optimize() # rigid.optimize(save_transformed=True)
+
+                # Get final moved image explicitly (single volume)
+                warp = rigid.get_warp_parameters(
+                    fixed_images=target_batch,
+                    moving_images=moving_batch,
+                )
                 
-                # Fireants optimization of ANTs registration result
-                # self.logger.info(f"Running Fireants optimization for {block}_{i}")
-                # moving_batch = BatchedImages([Image.load_file(str(out_file))])
+                rigid_moved = fireants_interpolator(
+                    moving_batch(),
+                    affine=warp['affine'],
+                    out_shape=warp['out_shape'],
+                    mode='bilinear',
+                    align_corners=True,
+                )[0]  # first (and only) batch element
+                print("rigid_moved shape:", rigid_moved.shape)
+
+                # QC image
+                rigid_qc = str(out_file).replace('.nii.gz', '_rigid.nii.gz')
+                im_in = nb.load(target_anat)
+                rigid_arr = rigid_moved.detach().cpu().numpy()
+                rigid_vol = np.transpose(np.squeeze(rigid_arr), (2,1,0))
+                nb.Nifti1Image(
+                    rigid_vol,
+                    affine=im_in.affine,
+                    header=im_in.header,
+                ).to_filename(rigid_qc)
+
+                # save ants registration file
+                rigid_txt = str(out_file).replace('.nii.gz', '_rigid_ants.txt')
+                if hasattr(rigid, 'save_as_ants_transforms'):
+                    rigid.save_as_ants_transforms(rigid_txt)
+
+                A = _rigid_matrix(rigid).cpu().numpy()  # 4x4
+                print(A)
+                print("Rigid matrix:", _rigid_matrix(rigid))
+            
+                # Step C: FireANTs affine (warm-start from rigid when supported)
+                aff_cfg = self.sdc_config["fireants_se2inplane_per_run"]['Affine']
+                self.logger.info(f"[se2gre] Running FireANTs affine for {block} idx={i}")
+                affine_warm_started = False
+                try:
+                    affine = AffineRegistration(
+                        scales=aff_cfg['scales'],
+                        iterations=aff_cfg['iterations'],
+                        fixed_images=target_batch,
+                        moving_images=moving_batch,
+                        optimizer=aff_cfg['optim'],
+                        tolerance=aff_cfg['tolerance'],
+                        optimizer_lr=aff_cfg['lr'],
+                        cc_kernel_size=aff_cfg['cc_kernel_size'],
+                        init_rigid=_rigid_matrix(rigid), # was init_affine
+                    )
+                    affine_warm_started = True
+                except TypeError:
+                    affine = AffineRegistration(
+                        scales=aff_cfg['scales'],
+                        iterations=aff_cfg['iterations'],
+                        fixed_images=target_batch,
+                        moving_images=moving_batch,
+                        optimizer=aff_cfg['optim'],
+                        tolerance=aff_cfg['tolerance'],
+                        optimizer_lr=aff_cfg['lr'],
+                        cc_kernel_size=aff_cfg['cc_kernel_size'],
+                    )
+                affine.optimize() # affine.optimize(save_transformed=True)
+
+                # QC image
+                warp = affine.get_warp_parameters(
+                    fixed_images=target_batch,
+                    moving_images=moving_batch,
+                )
+                moved_affine = fireants_interpolator(
+                    moving_batch(),
+                    affine=warp['affine'],
+                    out_shape=warp['out_shape'],
+                    mode='bilinear',
+                    align_corners=True,
+                )[0]
+
+                warped_out = str(out_file).replace('.nii.gz', '_affine.nii.gz')
+                im_in = nb.load(target_anat)
+                affine_arr = moved_affine.detach().cpu().numpy()
+                affine_vol = np.transpose(np.squeeze(affine_arr), (2,1,0))
+                nb.Nifti1Image(
+                    affine_vol,
+                    affine=im_in.affine,
+                    header=im_in.header,
+                ).to_filename(warped_out)
+
+                # save ants registration file
+                affine_txt = str(out_file).replace('.nii.gz', '_affine_ants.txt')
+                if hasattr(affine, 'save_as_ants_transforms'):
+                    affine.save_as_ants_transforms(affine_txt)
                 
-                # First: Affine registration
-                #aff_cfg = self.sdc_config["fireants_se2inplane_per_run"]['Affine']
-                #self.logger.debug(f"Running fireants affine registration")
-                #affine = AffineRegistration(scales=aff_cfg['scales'],
-                #                            iterations=aff_cfg['iterations'],
-                #                            fixed_images=target_batch,
-                #                            moving_images=moving_batch,
-                #                            optimizer=aff_cfg['optim'],
-                #                            tolerance=aff_cfg['tolerance'],
-                #                            optimizer_lr=aff_cfg['lr'],
-                #                            cc_kernel_size=aff_cfg['cc_kernel_size'])
-                #affine.optimize(save_transformed=True)
+                A = _rigid_matrix(affine).cpu().numpy()  # 4x4
+                print(A)
+                print("Affine start:", _rigid_matrix(affine))
+
+                # Step D: FireANTs SyN
+                syn_cfg = self.sdc_config["fireants_se2inplane_per_run"].get('SyN')
                 
-                # Second: Greedy (non-linear) registration
-                #grd_cfg = self.sdc_config["fireants_se2inplane_per_run"]['Greedy']
-                #self.logger.debug(f"Running fireants greedy registration")
-                #reg = GreedyRegistration(scales=grd_cfg['scales'],
-                #                        iterations=grd_cfg['iterations'],
-                #                        fixed_images=target_batch,
-                #                        moving_images=moving_batch,
-                #                        cc_kernel_size=grd_cfg['cc_kernel_size'],
-                #                        deformation_type=grd_cfg['deformation_type'],
-                #                        smooth_grad_sigma=grd_cfg['smooth_grad_sigma'],
-                #                        tolerance=grd_cfg['tolerance'],
-                #                        optimizer=grd_cfg['optim'],
-                #                        optimizer_lr=grd_cfg['lr'],
-                #                        init_affine=affine.get_affine_matrix().detach())
-                #reg.optimize(save_transformed=False)
-                #moved = reg.evaluate(target_batch, moving_batch)
+                # If no SyN config or SyNRegistration class, fall back to affine-only
+                if syn_cfg is None or SyNRegistration is None:
+                    self.logger.info(
+                        "[se2gre] No SyN config or SyNRegistration unavailable; "
+                        "using affine as final SE→GRE warp."
+                    )
+                   
+                    self.logger.info(f"[se2gre] Saved FireANTs affine warpfield: {affine_txt}")                  
+                    output_niis.append(Path(warped_out))
 
-                # Save the transform as ANTs format (this generates the _ants-wf.nii.gz file) 
-                #reg.save_as_ants_transforms(str(out_file).replace('.nii.gz', '_ants-wf.nii.gz'))
-                #self.logger.info(f"Saved Fireants transform to {str(out_file).replace('.nii.gz', '_ants-wf.nii.gz')}")
-                #should also save image
+                    continue  # skip SyN and go to next run
 
-                output_niis.append(out_file)
+                self.logger.info(f"[se2gre] Running FireANTs SyN for {block} idx={i}")
+                rigid_mat = _rigid_matrix(rigid)
+                affine_mat = _rigid_matrix(affine)
+                init_affine_for_syn = affine_mat if affine_warm_started else (affine_mat @ rigid_mat) 
 
-        # diagnostic images
-        draw_images_niis(output_niis,
-                        out_dir=self.log_dir / 'topup2gre_check')
-        mp4_from_pngs(sorted(list((self.log_dir / 'topup2gre_check').glob('*.png'))),
-                            output_mp4=self.log_dir / 'topup2gre_check' / f'{self.subject}_{self.session}_topup2gre_check_{self.subject}_{self.session}.mp4')
+                reg = SyNRegistration(
+                    scales=syn_cfg['scales'],
+                    iterations=syn_cfg['iterations'],
+                    fixed_images=target_batch,
+                    moving_images=moving_batch,
+                    cc_kernel_size=syn_cfg['cc_kernel_size'],
+                    smooth_grad_sigma=syn_cfg['smooth_grad_sigma'],
+                    smooth_warp_sigma=syn_cfg['smooth_warp_sigma'],
+                    tolerance=syn_cfg['tolerance'],
+                    optimizer=syn_cfg['optim'],
+                    optimizer_lr=syn_cfg['lr'],
+                    loss_type=syn_cfg.get('loss_type', 'cc'),
+                    init_affine=init_affine_for_syn,
+                )
+                reg.optimize()
+                moved = reg.evaluate(target_batch, moving_batch)
+
+                # Export warpfield for downstream concatenation (expected filename)
+                if not hasattr(reg, 'save_as_ants_transforms'):
+                    raise NotImplementedError(
+                        "SyNRegistration object does not support save_as_ants_transforms(); "
+                        "cannot export warp for downstream transform concatenation."
+                    )
+                reg.save_as_ants_transforms(str(out_file).replace('.nii.gz', '_ants-wf.nii.gz'))
+                self.logger.info(f"[se2gre] Saved FireANTs warpfield: {str(out_file).replace('.nii.gz', '_ants-wf.nii.gz')}")
+
+                # QC image
+                warped_out = str(out_file).replace('.nii.gz', '_fat.nii.gz')
+                im_in = nb.load(target_anat)
+                nb.Nifti1Image(
+                    moved.detach().cpu().numpy().squeeze().T,
+                    affine=im_in.affine,
+                    header=im_in.header,
+                ).to_filename(warped_out)
+                output_niis.append(Path(warped_out))
+
+        # diagnostics
+        draw_images_niis(output_niis, out_dir=self.log_dir / 'topup2gre_check')
+        mp4_from_pngs(
+            sorted(list((self.log_dir / 'topup2gre_check').glob('*.png'))),
+            output_mp4=self.log_dir / 'topup2gre_check' / f'{self.subject}_{self.session}_topup2gre_check_{self.subject}_{self.session}.mp4',
+        )
 
 
-
-    def run_concatenate_and_transform(self, epi_space: Optional[str] = None):
+    def run_concatenate_and_transform(self, epi_space: Optional[str] = None, resolution: Optional[str] = None):   
         """Concatenate the transforms created in this class's run history and apply them to the functional files.
 
         This method processes functional MRI data by applying a series of transformations
@@ -921,48 +1384,134 @@ class AOTSessionSpatialPreprocessing(object):
             and available in the specified paths.
 
         """
+        if epi_space is not None and resolution is not None:
+            raise ValueError("Provide only one of epi_space or resolution (config resolution name).")
+
+        if resolution is not None:
+            epi_space = self._epi_space_from_resolution_name(resolution)
+
         if epi_space is None:
             epi_space = self._default_epi_space()
 
         epi_space_fn = self.fiducial_anatomy_dir / epi_space / self.config['epi']['target_filename'].format(subject=self.subject)
         epi_space_mask_fn = self.fiducial_anatomy_dir / epi_space / self.config['epi']['target_brainmask'].format(subject=self.subject)
-        gnl_tf_fn = self.gnl_dir / self.subject / self.session / "func" / f"{self.subject}_{self.session}_{self.task}_run-1_bold_warp-itk.nii.gz"
-        
-         # Preflight checks (common failure mode: temp directory cleaned between stages)
+
+        # Use grad_nlin warp from persistent store (copied from gnl_dir if needed)
+        gnl_tf_fn = self._ensure_grad_nlin_tf()
+        # Session-level inplane->fiducial transform must be present in persistent store
+        inplane2fiducial_tf_fn = str(self._ensure_inplane2fiducial_tf())
+        # Ensure the persistent store has all required transforms (so scratch can be deleted)
+        self._preflight_transform_store()
+
+        # Preflight checks (common failure mode: temp directory cleaned between stages)
         missing_static = [p for p in [epi_space_fn, epi_space_mask_fn, gnl_tf_fn] if not Path(p).exists()]
         if missing_static:
             raise FileNotFoundError(
                 "Missing required reference/warp files for transform stage. "
                 f"Missing: {missing_static}."
             )
-        
-        
+
         for block, files in self.raw_sdc_block_files.items():
             for i, in_file in enumerate(files["func_files"]):
                 self.logger.info(f"Transform: {in_file} | block={block} idx={i}")
-                moco_tf_base_fn = self.func_temp_dir / 'moco_transforms' / Path(in_file).name.replace('.nii.gz', '_itk-unwarped_mcf_MAT_{TR}.mat')
-                topup_aff_tf_fn = self.fmap_temp_dir / f'topup2gre_{block}_{i}' / 'SE_to_session_transform' / 'transformComposite.h5'
-                greedy_run_inplane_tf_fn = self.fmap_temp_dir / f'topup2gre_{block}_{i}' / 'SE_to_inplane_image' / 'transform_Warped_ants-wf.nii.gz'
+                # Motion-correction transforms are stored persistently; ANTs txt conversions are written to scratch.
+                raw_name = Path(in_file).name
+                desc_name = raw_name.replace('_bold', '_desc-moco_bold', 1) if '_bold' in raw_name else raw_name
 
-                inplane2fiducial_tf_fn = self.ses_transform_dir / 'session2fiducial_itksnap.txt' # change to 'session2fiducial_itksnap.txt'
+                # Prefer BIDS-like stored filenames with desc-moco; fall back to legacy stored filenames.
+                moco_0000_new = self._stored_moco_dir() / desc_name.replace(
+                    '.nii.gz', '_itk-unwarped_mcf_MAT_0000.mat'
+                )
+                moco_name_for_store = desc_name if moco_0000_new.exists() else raw_name
 
-                # inplane2fiducial_tf_fn = self.output_dir / 'anat' / f'{self.subject}_{self.session}_inplane2fiducial.txt' ############
+                moco_tf_base_fn = str(
+                    self._stored_moco_dir()
+                    / moco_name_for_store.replace('.nii.gz', '_itk-unwarped_mcf_MAT_{TR}.mat')
+                )
+                moco_ants_dir = self.func_temp_dir / 'moco_transforms_ants'
+                moco_ants_dir.mkdir(parents=True, exist_ok=True)
+                moco_ants_tf_base_fn = str(
+                    moco_ants_dir
+                    / moco_name_for_store.replace('.nii.gz', '_itk-unwarped_mcf_MAT_{TR}-ants.txt')
+                )
+
+                # Topup initial moving transform (block-level) from persistent store
+                # IB - Modified name
+                fmap_name = self.sdc_block_files[block]['fmap_se_PA_file'][0].name.replace(
+                    '.nii.gz', '_mcf_mean_corrected_merged_field_disp.nii.gz'
+                )
+                topup_aff_tf_fn = str(self._stored_topup_disp_field(block, fmap_name))
+
+                # Per-run FireANTs warpfield from persistent store
+                greedy_run_inplane_tf_fn = str(self._stored_fireants_warp(Path(in_file).name))
                 self.logger.info(f"Using inplane2fiducial transform: {inplane2fiducial_tf_fn}")
                 output_directory = self.output_dir / 'func'
 
-                warp_run_to_fiducial_epispace_non_fireants(in_file=in_file,
-                                  epi_space_file=epi_space_fn,
-                                  epi_space_mask_file=epi_space_mask_fn,
-                                  gnl_tf_fn=gnl_tf_fn,
-                                  moco_tf_base_fn=moco_tf_base_fn,
-                                  topup_aff_tf_fn=topup_aff_tf_fn,
-                                  greedy_run_inplane_tf_fn=greedy_run_inplane_tf_fn,
-                                  inplane2fiducial_tf_fn=inplane2fiducial_tf_fn,
-                                  temp_dir=self.func_temp_dir,
-                                  output_dir=output_directory,
-                                  viz_dir=self.log_dir / 'func',
-                                  space_name=epi_space,
-                                  num_threads=self.system_info['n_cpus'])
+                # Persistent store should contain per-run transforms.
+                missing_per_run = []
+                for p in [Path(topup_aff_tf_fn), Path(greedy_run_inplane_tf_fn), Path(inplane2fiducial_tf_fn)]:
+                    if not p.exists():
+                        missing_per_run.append(p)
+                if missing_per_run:
+                    raise FileNotFoundError(
+                        "Missing per-run transforms required for final transform stage in persistent store. "
+                        "Run 'transforms_save' to sync from scratch. "
+                        f"Missing: {missing_per_run}"
+                    )
+               
+                # Apply per-TR transforms locally so we can control ordering.
+                # IMPORTANT: ANTs applies transforms in reverse order of specification.
+                # Therefore the list must be: LAST-applied -> ... -> FIRST-applied.
+                input_files = split_nii(in_file, self.func_temp_dir, overwrite=False)
+                mask = image_read(str(epi_space_mask_fn))
+                out_files = []
+                for tr in range(len(input_files)):
+                    nt.LinearTransformsMapping.from_filename(
+                        str(moco_tf_base_fn).format(TR=f'{str(tr).zfill(4)}'),
+                        fmt='fsl',
+                        reference=input_files[tr],
+                        moving=input_files[tr],
+                    ).to_filename(
+                        str(moco_ants_tf_base_fn).format(TR=f'{str(tr).zfill(4)}'),
+                        fmt='ants',
+                    )
+                    opf_this_tr = Path(self.func_temp_dir) / input_files[tr].name.replace(
+                        '.nii.gz', f'_space-{epi_space}.nii.gz'
+                    )
+                    ApplyTransforms(
+                        dimension=3,
+                        reference_image=epi_space_fn,
+                        input_image=input_files[tr],
+                        transforms=[
+                            inplane2fiducial_tf_fn,
+                            greedy_run_inplane_tf_fn,
+                            topup_aff_tf_fn,
+                            str(moco_ants_tf_base_fn).format(TR=f'{str(tr).zfill(4)}'),
+                            str(gnl_tf_fn),
+                        ],
+                        interpolation='LanczosWindowedSinc',
+                        input_image_type=0,
+                        default_value=0,
+                        float=True,
+                        num_threads=16,
+                        output_image=str(opf_this_tr),
+                    ).run()
+                    out_files.append(str(opf_this_tr))
+                    tr_img = image_read(str(opf_this_tr)).mask_image(mask)
+                    tr_img.to_filename(str(opf_this_tr))
+
+                total_opf = concat_imgs(out_files)
+                total_opf_32 = nb.Nifti1Image(total_opf.get_fdata().astype(np.float32), total_opf.affine, total_opf.header)
+                total_opf_32.to_filename(output_directory / Path(in_file).name.replace('.nii.gz', f'_space-{epi_space}.nii.gz'))
+                make_mov(
+                    image_files=out_files,
+                    loop=1,
+                    duration=5,
+                    labels=None,
+                    opd=(self.log_dir / 'func') / Path(in_file).name.replace('.nii.gz', ''),
+                    opf=(self.log_dir / 'func') / Path(in_file).name.replace('.nii.gz', '.mp4'),
+                )
+
 
 
 def warp_run_to_fiducial_epispace_non_fireants(
@@ -1053,10 +1602,45 @@ def main():
     parser.add_argument("-s", "--subject", type=str, help="Subject, as 'sub-001'", required=False, default='sub-006')
     parser.add_argument("-ss", "--session", type=str, help="Session, as 'ses-7t01'", required=False, default='ses-7t01')
     parser.add_argument("-t", "--task", type=str, help="Task, as 'task-locUnc'", required=False, default='task-locUnc')
-    parser.add_argument("-st", "--stage", type=str, help="Stage to run: 'all', 'anat', 'sdc', 'moco', 'se2gre', 'transform'", required=False, default='all')
+    parser.add_argument("-st", "--stage", type=str, help="Stage to run: 'all', 'anat', 'sdc', 'moco', 'se2gre', 'transforms_save', 'transform'", required=False, default='all')
     parser.add_argument("-c", "--config", type=str, help="Path to the config file", required=False, default="/data1/projects/dumoulinlab/Lab_members/Bloem/programs/AOT/fmri_preprocessing/config.yml")
     parser.add_argument("--n-cpus", type=int, default=None, help="Number of CPUs to use (overrides config if set)")
+    parser.add_argument(
+        "--force",
+        "--recompute",
+        dest="recompute",
+        action="store_true",
+        help=(
+            "Force recomputation: run stages even if expected outputs already exist. "
+            "This does NOT delete outputs; it reruns the stage and may overwrite files with the same names."
+        ),
+    )
+    parser.add_argument(
+        "--recompute-stages",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated list of stages to recompute (subset of: inplane,sdc,moco,sdc2inplane,transforms_save,transform). "
+            "If omitted and --recompute is set, all stages are recomputed."
+        ),
+    )
+    parser.add_argument(
+        "-r",
+        "--resolution",
+        type=str,
+        required=False,
+        default=None,
+        help=(
+            "Name of a resolution entry under cfg['epi'] (e.g. 'high_resolution', 'medium_resolution', "
+            "'low_resolution', 'super_low_resolution'). If set, overrides cfg['epi']['preproc_resolution'] "
+            "for the final transform stage."
+        ),
+    )
     args = parser.parse_args()
+
+    recompute_stages = None
+    if args.recompute_stages:
+        recompute_stages = {s.strip() for s in args.recompute_stages.split(',') if s.strip()}
 
     aotprep = AOTSessionSpatialPreprocessing(
         config_file=args.config,
@@ -1087,22 +1671,33 @@ def main():
                 aotprep.run_moco()
     elif args.stage == 'se2gre':
         with aotprep._stage_log_context('se2gre'):
-            #if aotprep._se2gre_done():
-            #    aotprep.logger.info("[stage:se2gre] Outputs already exist. Skipping.")
-            #else:
-            aotprep.run_sdc_coreg()
+            if aotprep._se2gre_done():
+                aotprep.logger.info("[stage:se2gre] Outputs already exist. Skipping.")
+            else:
+                aotprep._select_gpu_with_most_free_memory()
+                aotprep.run_sdc_coreg()
+                aotprep.logger.info("[stage:se2gre] Releasing GPU memory...")
+                aotprep._release_gpu_memory()
+    elif args.stage == 'transforms_save':
+        with aotprep._stage_log_context('transforms_save'):
+            force = aotprep._should_recompute_stage('transforms_save', args.recompute, recompute_stages)
+            if aotprep._transforms_save_done() and not force:
+                aotprep.logger.info("[stage:transforms_save] Outputs already exist. Skipping.")
+            else:
+                if force:
+                    aotprep.logger.info("[stage:transforms_save] Recompute forced. Running despite existing outputs.")
+                aotprep.run_transforms_save()
     elif args.stage == 'transform':
-        # run both epi spaces, each with its own per-stage log
-        with aotprep._stage_log_context('transform_epi_1.7mm'):
-            if aotprep._transform_done('epi_1.7mm'):
-                aotprep.logger.info("[stage:transform_epi_1.7mm] Outputs already exist. Skipping.")
+        epi_space = aotprep._epi_space_from_resolution_name(args.resolution)
+        with aotprep._stage_log_context(f'transform_{epi_space}'):
+            stage_name = f'transform_{epi_space}'
+            force = aotprep._should_recompute_stage(stage_name, args.recompute, recompute_stages) or aotprep._should_recompute_stage('transform', args.recompute, recompute_stages)
+            if aotprep._transform_done(epi_space) and not force:
+                aotprep.logger.info(f"[stage:transform_{epi_space}] Outputs already exist. Skipping.")
             else:
-                aotprep.run_concatenate_and_transform(epi_space='epi_1.7mm')
-        with aotprep._stage_log_context('transform_epi_0.85mm'):
-            if aotprep._transform_done('epi_0.85mm'):
-                aotprep.logger.info("[stage:transform_epi_0.85mm] Outputs already exist. Skipping.")
-            else:
-                aotprep.run_concatenate_and_transform(epi_space='epi_0.85mm')
+                if force:
+                    aotprep.logger.info(f"[stage:transform_{epi_space}] Recompute forced. Running despite existing outputs.")
+                aotprep.run_concatenate_and_transform(epi_space=epi_space)
 
 if __name__ == "__main__":
     main()

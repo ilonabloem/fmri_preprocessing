@@ -23,7 +23,13 @@ from nipype.interfaces.c3 import C3dAffineTool
 
 from sdcflows.transform import fmap_to_disp
 
-from ants.registration.interface import motion_correction
+# Newer ANTsPy: motion_correction exposed at top-level or via registration
+try:
+    from ants.registration.interface import motion_correction  # stable path in recent versions
+except ImportError:
+    # Fallbacks for newer/other layouts
+    from ants.registration.registration import motion_correction  # some versions
+      
 from aotprep.utils import make_gif
 
 

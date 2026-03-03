@@ -82,20 +82,20 @@ sdc:
     Combined:
       dimension: 3
       transforms: ['Rigid'] #["Rigid","Affine"]
-      metric: ["MI","MI"]
-      metric_weight: [1,1]
-      transform_parameters: [[0.1],[0.1]]
+      metric: ["MI"] #,"MI"]
+      metric_weight: [1] #,1]
+      transform_parameters: [[0.1]] #,[0.1]]
       radius_or_number_of_bins: [32,32]
-      sampling_strategy: ["Random", "Random"]
-      sampling_percentage: [0.25, 0.25]
-      convergence_threshold: [0.00000001, 0.0000000001]
-      convergence_window_size: [10, 10]
-      smoothing_sigmas: [[2,1,0], [2,1,0]]
-      sigma_units: ["mm", "mm"]
-      shrink_factors: [[4,2,1], [4,2,1]]
+      sampling_strategy: ["Random"] #, "Random"]
+      sampling_percentage: [0.25] #, 0.25]
+      convergence_threshold: [0.00000001] #, 0.0000000001]
+      convergence_window_size: [10] #, 10]
+      smoothing_sigmas: [[2,1,0]] #, [2,1,0]]
+      sigma_units: ["mm"] #, "mm"]
+      shrink_factors: [[4,2,1]] #, [4,2,1]]
       winsorize_lower_quantile: 0.005
       winsorize_upper_quantile: 0.995
-      number_of_iterations: [[1000,500,250], [1000,500,250]]
+      number_of_iterations: [[1000,500,250]] #, [1000,500,250]]
       verbose: True
       collapse_output_transforms: True
       write_composite_transform: True
@@ -204,16 +204,33 @@ sdc:
       float: True
       invert_initial_moving_transform: False
   fireants_se2inplane_per_run:
-    Greedy:
+    Rigid:
+      # Rigid stage should absorb gross head/pose differences so affine doesn't do unnecessary work.
       scales: [8, 4, 2, 1]
-      iterations: [300, 200, 100, 50]
-      optim: 'adam'
-      lr: 0.5
+      iterations: [800, 400, 200, 100]
+      optim: 'Adam'
+      lr: 0.0003
       cc_kernel_size: 5
       tolerance: 0.0000001
-      smooth_grad_sigma: 1
-      deformation_type: 'compositive'
+    Affine:
+      scales: [8, 4, 2, 1]
+      iterations: [300, 200, 150, 100]
+      optim: 'Adam'
+      lr: 0.0002 # smaller than rigid
+      cc_kernel_size: 5
+      tolerance: 0.000001
+    #SyN:
+    #  scales: [8, 4, 2, 1]
+    #  iterations: [1600, 1200, 600, 400]
+    #  optim: 'adam'
+    #  lr: 0.1
+    #  cc_kernel_size: 5
+    #  tolerance: 0.0000001
+    #  smooth_grad_sigma: 1.0
+    #  smooth_warp_sigma: 0.25
+    #  loss_type: 'cc'
 reg:
+  fmap2inplane_transform: rigid # rigid, affine or syn
   ants_session2fiducial:
     Rigid:
       dimension: 3
